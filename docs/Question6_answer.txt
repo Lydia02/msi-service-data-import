@@ -1,0 +1,26 @@
+Subject: Import prototype - release recommendation
+
+Good morning,
+
+Recommendation: do not release the prototype in full tomorrow. Testing showed that a corrected or re-sent file overwrites stored values immediately, with no approval. Facility 5249's October Implanon changed from 2 to 12, then to 40. The changes are logged, but approved data is not protected.
+
+Deliverable by the deadline: the validated July to October load and reports. All 25 tests pass, October reconciles exactly to the source (398,367 services), and the 190 rejected rows are listed with reasons. No corrections will be loaded until the fix is in.
+
+Fix and approval: lock approved months so any change is held until approved. I will verify this with new tests, a full test run and a reconciliation on a copy of the database, then request sign-off from you and the data owner.
+
+Deferred: live SQL Server and SharePoint connections. They are not needed for this deadline and add risk.
+
+Kind regards,
+Lydia
+
+
+BACKLOG
+
+1. Protect approved data (2 days)
+   Done when: approved months cannot be changed by any import; changes wait as pending with old value, new value and reason; only an approver can apply them, and the approval is logged; all tests pass.
+
+2. Facility master list and four-digit ID check (2-3 days, once MSI supplies the list)
+   Done when: IDs must have four digits; IDs not on the list are flagged; IDs 7487 and 4866 are resolved.
+
+3. Monitoring and alerts (2 days)
+   Done when: each run records whether it reconciles with the source; a failed or unreconciled run alerts the support mailbox within 15 minutes; tested with a simulated failure.
