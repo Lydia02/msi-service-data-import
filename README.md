@@ -140,6 +140,32 @@ before/after counts and totals. See [fixtures/README.md](fixtures/README.md) for
 | After correction | 4,778 | 398,396 | 1,238,100 | 2 |
 | After resubmitting it | 4,778 | 398,396 | 1,238,100 | 2 |
 
+## Integration failure and retry (Question 3)
+`integration_demo/` is a small, self-contained mock of a paginated API import (no live system):
+
+| File | Purpose |
+|---|---|
+| `mock_api.py` | Fake API: 800 records, 500 per page, can time out on chosen pages |
+| `loaders.py` | `naive_import` (reproduces the incident), `find_and_quarantine_duplicates` (recovery), `safe_import` (the fix) |
+| `demo_incident.py` | Runs the incident, the recovery and the fix, and prints the evidence |
+| `../tests/test_integration_demo.py` | Six failure-and-retry tests |
+
+```bash
+python integration_demo/demo_incident.py
+```
+
+| Scenario | Rows stored | Status reported |
+|---|---|---|
+| Faulty loader, page 2 times out once | 1,300 (500 duplicates of page 1) | "Success" (wrong) |
+| After quarantining duplicates | 800 (500 moved to quarantine, not deleted) | n/a |
+| Fixed loader, same timeout | 800 (page 1 fetched once, retry resumes at page 2) | COMPLETE |
+| Fixed loader, page 2 keeps failing | 500, checkpoint at page 1 | INCOMPLETE, then COMPLETE after resuming |
+| Fixed loader run again | 800 | COMPLETE (idempotent) |
+
+The fix: a unique key on the source record ID with upsert, a checkpoint saved in the same
+transaction as each page, limited retries, and a final reconciliation (pages committed, rows
+written vs source total, no duplicate keys) before a run may be reported as COMPLETE.
+
 ## Implemented vs proposed
 **Implemented:** everything above.
 
