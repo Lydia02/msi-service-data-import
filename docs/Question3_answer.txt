@@ -1,15 +1,28 @@
 1. Root cause and evidence
-The retry was neither resumable nor idempotent. Page 1 was committed, page 2 timed out, and the retry restarted at page 1 and inserted it again: plain inserts, no unique key on the source record ID and no saved checkpoint. "Success" only meant the last request returned; nothing compared the 800 source records with rows written.
-Evidence: 1,300 - 800 = 500, exactly one page. The log shows page 1, page 2 timeout, page 1 again. The 500 duplicated IDs are exactly page 1's range and carry the retry's load time.
+The job could not retry safely. It saved page 1, and when page 2 timed out it started again from page 1 and saved those 500 records again. It did not remember which pages were saved, and nothing stopped the same record being stored twice. It reported "Success" because the last request worked; nothing checked the record count.
+Evidence: the 500 extra rows equal exactly one page (1,300 - 800); the job log shows page 1, a timeout on page 2, then page 1 again; and every duplicate belongs to page 1, saved at two different times.
 
-2. Identifying affected records
-Group by source record ID and find IDs stored more than once. Keep the first copy and compare each extra copy with it. Identical copies move to a quarantine table, not deleted; copies that differ are flagged for review. Records stored once are never touched. Afterwards, distinct IDs must equal 800.
+2. Finding the affected records
+Group records by source ID; any ID stored more than once is affected. Keep the first copy and compare the others with it: exact copies move to a quarantine table, not deleted, and copies that differ are flagged for a person to check. Records stored once are not touched. If there is no source ID, compare whole records instead.
 
-3. Containment, recovery, prevention
-Pause the schedule and mark the run failed so reports stop using it. Back up the table, quarantine the duplicates, reconcile to 800 against the source, then rerun affected reports.
-Prevent recurrence: a unique key on source ID with upsert, so repeats cannot add rows; a checkpoint (last committed page) saved in the same transaction as each page, so retries resume instead of restarting; limited retries with backoff, then stop as INCOMPLETE.
+3. Containment, recovery and prevention
+Pause the job and mark the run failed so reports stop using it. Back up the table, quarantine the duplicates, confirm 800 records remain, then rerun affected reports.
+To prevent it: make the source ID unique, so a repeat updates the existing record rather than adding one; save a bookmark of the last completed page with each page, so a retry continues instead of restarting; stop after a few failed retries and report the run as incomplete.
 
 4. Monitoring
-Monitor the run, not the request. A run is COMPLETE only when every expected page is committed, rows written equal the source total and no duplicate keys exist; otherwise it is INCOMPLETE or MISMATCH and raises an alert. Log pages, retries and counts per run.
+A successful request only means one page came back. A successful import means every expected page was saved, the record count matches the source (800 = 800) and there are no duplicates. Monitoring must judge the run, not the last request; anything less is incomplete and raises an alert.
 
-Demonstration: integration_demo/ (mock API). Faulty loader: 1,300 rows, "Success". Quarantine: 500 moved, 800 remain. Fixed loader: page 1 fetched once, 800 rows, COMPLETE; rerun stays 800.
+---------------------------------------------------------------
+FAILURE-AND-RETRY TEST (test evidence, not counted)
+Mock API, no live access. Code: https://github.com/Lydia02/msi-service-data-import/tree/main/integration_demo
+
+Test: retry after a page 2 timeout must not create duplicates
+- Setup: a mock API with 800 records in pages of 500. The first request for page 2 times out.
+- Expected: page 1 is fetched only once, the retry continues at page 2, 800 records are stored, and the run is marked complete.
+- Result with the original approach: page 1 was fetched again, 1,300 rows were stored and the job said "Success". The incident is reproduced.
+- Result with the fixed approach: page 1 fetched once, page 2 retried once, 800 records stored, run marked complete. PASS.
+
+Supporting checks (all pass):
+- Clean-up of the faulty run moved the 500 extra copies to quarantine and left 800 records; nothing was deleted.
+- When page 2 kept failing, the run stopped as incomplete with 500 records, then resumed later and reached 800.
+- Running the fixed import again still gave 800 records.
