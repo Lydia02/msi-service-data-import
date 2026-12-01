@@ -1,0 +1,14 @@
+Fixture: fixtures/oct_2025_correction_TEST.csv (original files unchanged) holds three Oct-25 rows: facility 5249 with Implanon changed from 2 to 12, facility 0977 (missing from October), and facility 2160 with Depo = -3. demo_correction.py demonstrates every step.
+
+1. Recognition: the record key is facility ID + period. 5249/2025-10 exists with different values, so it is updated. 0977/2025-10 does not exist, so it is inserted. 2160 fails validation, so it is rejected with its line and reason, and the stored 2160 record stays unchanged. Identical rows count as unchanged; records not in the file are untouched.
+
+2. Traceability: a reason is mandatory. Every change writes the old value, new value, reason, batch, source file and line to change_history; new records are logged too. Each batch stores the file checksum, mode and counts.
+
+3. Partial failure: each file runs in one transaction. A simulated failure after two writes rolled everything back; the batch was logged as failed and can be rerun safely.
+
+4. Resubmission: the second run gave 0 new, 0 updated, 2 unchanged; the invalid row was rejected again; no new history rows.
+
+Before -> after:
+Oct records 4,777 -> 4,778; Oct facilities 4,777 -> 4,778; Oct services 398,367 -> 398,396 (+10, +19); all services 1,238,071 -> 1,238,100.
+
+A correction file is a set of changes, not a complete replacement. Consequence: records absent from the file are kept, so a three-row file cannot wipe October. However, a correction cannot delete a record; removal needs a separate, explicit, audited step.

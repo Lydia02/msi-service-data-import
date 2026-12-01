@@ -13,6 +13,7 @@ Usage (run `python msi_import.py --help` for details):
     python msi_import.py summary
     python msi_import.py export
     python msi_import.py trace 5249
+    python msi_import.py correct fixtures/oct_2025_correction_TEST.csv --reason "..."
 """
 
 import argparse
@@ -67,6 +68,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS import_batch (
     batch_id      INTEGER PRIMARY KEY AUTOINCREMENT,
     source_file   TEXT NOT NULL,
+    mode          TEXT NOT NULL DEFAULT 'monthly',   -- monthly / correction
     file_sha256   TEXT NOT NULL,
     change_reason TEXT,
     started_at    TEXT NOT NULL,
@@ -135,6 +137,11 @@ def connect(db_path):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    # Upgrade databases created before the 'mode' column existed.
+    columns = [r["name"] for r in conn.execute("PRAGMA table_info(import_batch)")]
+    if "mode" not in columns:
+        conn.execute("ALTER TABLE import_batch ADD COLUMN mode TEXT NOT NULL DEFAULT 'monthly'")
+        conn.commit()
     return conn
 
 
@@ -302,9 +309,18 @@ def check_file(path):
 COMPARE_FIELDS = ["facility_name"] + SERVICE_COLUMNS
 
 
-def import_file(conn, path, reason=None):
+class SimulatedFailure(Exception):
+    """Raised on purpose by --simulate-failure-after, to demonstrate rollback."""
+
+
+def import_file(conn, path, reason=None, mode="monthly", fail_after=None):
     """Import one file. All-or-nothing: if anything fails, nothing is saved
-    except a 'failed' receipt in import_batch."""
+    except a 'failed' receipt in import_batch.
+
+    mode       'monthly' for a normal monthly file, 'correction' for a corrected file.
+               Both are processed as a SET OF CHANGES: only keys present in the file
+               are touched; every other stored record is left exactly as it is.
+    fail_after testing only - stop with an error after this many records are written."""
     path = Path(path)
     source = path.name
     file_hash = sha256_of(path)
@@ -314,20 +330,23 @@ def import_file(conn, path, reason=None):
     try:
         valid, rejected, rows_read = check_file(path)
     except FileRejected as exc:
-        return record_failed_batch(conn, source, file_hash, reason, started, str(exc))
+        return record_failed_batch(conn, source, file_hash, reason, started, str(exc), mode)
 
     counts = {"inserted": 0, "updated": 0, "unchanged": 0}
     try:
         with conn:  # BEGIN ... COMMIT, or ROLLBACK on any error
             cur = conn.execute(
-                "INSERT INTO import_batch (source_file, file_sha256, change_reason,"
-                " started_at, status, rows_read) VALUES (?,?,?,?, 'in_progress', ?)",
-                (source, file_hash, reason, started, rows_read))
+                "INSERT INTO import_batch (source_file, mode, file_sha256, change_reason,"
+                " started_at, status, rows_read) VALUES (?,?,?,?,?, 'in_progress', ?)",
+                (source, mode, file_hash, reason, started, rows_read))
             batch_id = cur.lastrowid
 
-            for line_no, rec in valid:
-                outcome = upsert_record(conn, rec, batch_id, source, line_no, reason)
+            for written, (line_no, rec) in enumerate(valid, 1):
+                outcome = upsert_record(conn, rec, batch_id, source, line_no, reason,
+                                        log_inserts=(mode == "correction"))
                 counts[outcome] += 1
+                if fail_after is not None and written >= fail_after:
+                    raise SimulatedFailure(f"simulated failure after {written} record(s) written")
 
             for line_no, raw_dict, why in rejected:
                 conn.execute(
@@ -343,15 +362,16 @@ def import_file(conn, path, reason=None):
                  len(rejected), batch_id))
     except Exception as exc:  # the transaction has been rolled back
         return record_failed_batch(conn, source, file_hash, reason, started,
-                                   f"rolled back: {exc}")
+                                   f"rolled back: {exc}", mode)
 
     return dict(conn.execute("SELECT * FROM import_batch WHERE batch_id=?",
                              (batch_id,)).fetchone())
 
 
-def upsert_record(conn, rec, batch_id, source, line_no, reason):
+def upsert_record(conn, rec, batch_id, source, line_no, reason, log_inserts=False):
     """Insert a new record, update a changed one (logging old values),
-    or leave an identical one untouched. Returns the outcome."""
+    or leave an identical one untouched. Returns the outcome.
+    log_inserts=True also writes new records to change_history (used for corrections)."""
     existing = conn.execute(
         "SELECT * FROM service_record WHERE facility_id=? AND period=?",
         (rec["facility_id"], rec["period"])).fetchone()
@@ -365,6 +385,14 @@ def upsert_record(conn, rec, batch_id, source, line_no, reason):
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rec["facility_id"], rec["period"], rec["period_label"], rec["facility_name"],
              *[rec[c] for c in SERVICE_COLUMNS], source, line_no, batch_id, batch_id, ts))
+        if log_inserts:
+            conn.execute(
+                "INSERT INTO change_history (facility_id, period, field, old_value, new_value,"
+                " batch_id, source_file, source_row, reason, changed_at)"
+                " VALUES (?,?,'(new record)',NULL,?,?,?,?,?,?)",
+                (rec["facility_id"], rec["period"],
+                 "total=" + str(sum(rec[c] for c in SERVICE_COLUMNS)),
+                 batch_id, source, line_no, reason, ts))
         return "inserted"
 
     changed = [f for f in COMPARE_FIELDS if existing[f] != rec[f]]
@@ -387,12 +415,12 @@ def upsert_record(conn, rec, batch_id, source, line_no, reason):
     return "updated"
 
 
-def record_failed_batch(conn, source, file_hash, reason, started, message):
+def record_failed_batch(conn, source, file_hash, reason, started, message, mode="monthly"):
     with conn:
         cur = conn.execute(
-            "INSERT INTO import_batch (source_file, file_sha256, change_reason, started_at,"
-            " finished_at, status, error_message) VALUES (?,?,?,?,?, 'failed', ?)",
-            (source, file_hash, reason, started, now(), message))
+            "INSERT INTO import_batch (source_file, mode, file_sha256, change_reason, started_at,"
+            " finished_at, status, error_message) VALUES (?,?,?,?,?,?, 'failed', ?)",
+            (source, mode, file_hash, reason, started, now(), message))
     return dict(conn.execute("SELECT * FROM import_batch WHERE batch_id=?",
                              (cur.lastrowid,)).fetchone())
 
@@ -431,7 +459,9 @@ def print_table(rows, columns=None):
 
 
 def print_batch(b):
-    print(f"\n[batch {b['batch_id']}] {b['source_file']}  status={b['status']}")
+    print(f"\n[batch {b['batch_id']}] {b['source_file']}  mode={b['mode']}  status={b['status']}")
+    if b["mode"] == "correction":
+        print(f"  reason    : {b['change_reason']}")
     if b["status"] == "failed":
         print(f"  ERROR: {b['error_message']}  (nothing from this file was saved)")
         return
@@ -523,9 +553,19 @@ def main(argv=None):
     p.add_argument("--db", default=str(DEFAULT_DB), help="SQLite database file")
     sub = p.add_subparsers(dest="command", required=True)
 
-    pi = sub.add_parser("import", help="import one or more CSV files")
+    pi = sub.add_parser("import", help="import one or more monthly CSV files")
     pi.add_argument("files", nargs="+")
     pi.add_argument("--reason", help="reason recorded for any changed values")
+
+    pc = sub.add_parser("correct", help="apply a corrected file (a set of changes)")
+    pc.add_argument("file")
+    pc.add_argument("--reason", required=True,
+                    help="why the correction was sent, e.g. 'Program officer correction 2025-11-28'")
+
+    for sp in (pi, pc):
+        sp.add_argument("--simulate-failure-after", type=int, metavar="N",
+                        help="TESTING ONLY: stop with an error after N records are written, "
+                             "to show that nothing is saved")
 
     sub.add_parser("summary", help="print the monthly summary")
 
@@ -549,10 +589,13 @@ def main(argv=None):
                   " sep_revised.csv oct_revised.csv")
             return 1
 
-    if args.command == "import":
+    if args.command in ("import", "correct"):
+        files = args.files if args.command == "import" else [args.file]
+        mode = "monthly" if args.command == "import" else "correction"
         failed = False
-        for f in args.files:
-            batch = import_file(conn, f, args.reason)
+        for f in files:
+            batch = import_file(conn, f, args.reason, mode=mode,
+                                fail_after=args.simulate_failure_after)
             print_batch(batch)
             failed = failed or batch["status"] == "failed"
         print("\nMonthly summary (all data in the database):")

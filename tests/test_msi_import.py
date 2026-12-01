@@ -96,6 +96,50 @@ class ImportTests(unittest.TestCase):
                               "FROM change_history").fetchone()
         self.assertEqual(tuple(h), ("iud", "1", "7", "facility re-count"))
 
+    # ---- corrections (Question 2) -------------------------------------------
+    def load_october(self):
+        body = ("Oct-25,BO | A,5249,1,0,2,0,5,1,5\n"
+                "Oct-25,PL | B,2160,10,0,3,1,3,0,1\n")
+        m.import_file(self.conn, self.write("oct.csv", body))
+
+    def correction_file(self):
+        return self.write("fix.csv",
+                          "Oct-25,BO | A,5249,1,0,12,0,5,1,5\n"      # changed value
+                          "Oct-25,BE | C,0977,0,0,10,4,2,0,3\n"      # new record
+                          "Oct-25,PL | B,2160,10,0,3,1,-3,0,1\n")    # invalid
+
+    def stored(self, fid):
+        return self.conn.execute("SELECT * FROM service_record WHERE facility_id=?",
+                                 (fid,)).fetchone()
+
+    def test_correction_updates_inserts_rejects(self):
+        self.load_october()
+        b = m.import_file(self.conn, self.correction_file(), "officer fix", mode="correction")
+        self.assertEqual((b["updated"], b["inserted"], b["rejected"]), (1, 1, 1))
+        self.assertEqual(self.stored("5249")["implanon"], 12)
+        self.assertEqual(self.stored("0977")["implanon"], 10)
+        self.assertEqual(self.stored("2160")["depo"], 3)          # invalid row did not touch it
+        fields = [r[0] for r in self.conn.execute("SELECT field FROM change_history")]
+        self.assertEqual(sorted(fields), ["(new record)", "implanon"])
+
+    def test_failure_partway_saves_nothing(self):
+        self.load_october()
+        b = m.import_file(self.conn, self.correction_file(), "officer fix",
+                          mode="correction", fail_after=2)
+        self.assertEqual(b["status"], "failed")
+        self.assertEqual(self.stored("5249")["implanon"], 2)       # update rolled back
+        self.assertIsNone(self.stored("0977"))                     # insert rolled back
+        self.assertEqual(self.count("change_history"), 0)
+        self.assertEqual(self.count("rejected_record"), 0)
+
+    def test_correction_resubmitted_changes_nothing(self):
+        self.load_october()
+        f = self.correction_file()
+        m.import_file(self.conn, f, "officer fix", mode="correction")
+        b = m.import_file(self.conn, f, "officer fix", mode="correction")
+        self.assertEqual((b["inserted"], b["updated"], b["unchanged"]), (0, 0, 2))
+        self.assertEqual(self.count("change_history"), 2)          # no new history rows
+
     def test_summary_totals(self):
         body = ("Jul-25,AB | A,1001,1,2,3,4,5,6,7\n"
                 "Jul-25,AB | B,1002,0,0,0,0,0,0,0\n")

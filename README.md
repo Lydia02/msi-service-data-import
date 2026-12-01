@@ -117,6 +117,29 @@ All rules are constants at the top of `msi_import.py` (section 1) so they are ea
 
 Re-importing all four files gives 0 new, 0 updated, 15,676 unchanged and the same totals.
 
+## Corrected submissions (Question 2)
+A corrected file is applied with its own command, which **requires a reason**:
+```bash
+python msi_import.py correct fixtures/oct_2025_correction_TEST.csv --reason "Program officer correction"
+```
+- It is processed as a **set of changes**, not a complete replacement: only the keys in the
+  file are touched; every other stored record stays as it is. A correction cannot delete a record.
+- Changed values: old value, new value, reason, batch, file and line go to `change_history`.
+  New records added by a correction are logged there too, as `(new record)`.
+- Invalid rows are rejected as usual, and the record already stored for that key is not touched.
+- The whole file is one transaction: a failure partway saves nothing (try `--simulate-failure-after 2`).
+- Submitting the same correction again gives 0 new, 0 updated, all unchanged.
+
+`python demo_correction.py` runs the full story on a separate database (`q2_demo.db`) and prints
+before/after counts and totals. See [fixtures/README.md](fixtures/README.md) for the test file.
+
+| Step | Oct records | Oct total services | All services | History rows |
+|---|---|---|---|---|
+| Before correction | 4,777 | 398,367 | 1,238,071 | 0 |
+| After a simulated failure | 4,777 | 398,367 | 1,238,071 | 0 |
+| After correction | 4,778 | 398,396 | 1,238,100 | 2 |
+| After resubmitting it | 4,778 | 398,396 | 1,238,100 | 2 |
+
 ## Implemented vs proposed
 **Implemented:** everything above.
 
